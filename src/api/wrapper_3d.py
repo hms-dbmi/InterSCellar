@@ -37,12 +37,8 @@ def find_cell_neighbors_3d(
     metadata_csv_path: str,
     max_distance_um: float = 0.5,
     voxel_size_um: tuple = (0.56, 0.28, 0.28),
-    centroid_prefilter_radius_um: float = 75.0,
     cell_id: str = 'CellID',
     cell_type: str = 'phenotype',
-    centroid_x: str = 'X_centroid',
-    centroid_y: str = 'Y_centroid',
-    centroid_z: str = 'Z_centroid',
     db_path: Optional[str] = None,
     output_csv: Optional[str] = None,
     output_anndata: Optional[str] = None,
@@ -52,7 +48,57 @@ def find_cell_neighbors_3d(
     load_surfaces_pickle: Optional[str] = None,
     save_graph_state_pickle: Optional[str] = None
 ) -> Tuple[Optional[pd.DataFrame], Optional[object], Optional[object]]:
-    
+    """Build the surface-based 3D cell neighbor graph from a cell segmentation.
+
+    Two cells are neighbors when their segmented surfaces are in contact or lie within
+    max_distance_um of each other. Centroids are not used.
+
+    1. Touching neighbors: pairs of cells that share a voxel face (6-connectivity),
+       found by one slice-by-slice pass over the whole volume.
+    2. Near-neighbors (max_distance_um > 0): for each cell A, an exact Euclidean
+       distance transform from A is computed inside A's bounding box padded by
+       ceil(max_distance_um / voxel size) per axis,
+
+           D(p) = min over voxels q of A of ||p - q||   (in um, using voxel_size_um)
+
+       and every other cell with at least one voxel where D(p) <= max_distance_um is a
+       neighbor of A. This is a dilation of A that follows A's own shape. Pairs already
+       found as touching are not repeated.
+
+    Each edge records both cell IDs, both cell types and neighbor_type ("touching" or
+    "near"). Setting max_distance_um = 0 returns touching pairs only.
+
+    Args:
+        ome_zarr_path: Cell segmentation OME-Zarr whose labels are the cell IDs.
+        metadata_csv_path: Per-cell metadata CSV. Only the two columns named by cell_id
+            and cell_type are read; any other columns are ignored.
+        max_distance_um: Surface-to-surface threshold in um. 0 = touching only.
+        voxel_size_um: Voxel size in um, (z, y, x).
+        cell_id: Name of the metadata column holding the integer cell IDs that match the
+            mask labels. Rows with no value in this column are dropped with a warning.
+        cell_type: Name of the metadata column holding each cell's type or phenotype.
+        db_path: Output SQLite path. Default: <metadata stem>_neighbor_graph.db next to
+            the metadata CSV.
+        output_csv: Output edge CSV. Default: <metadata stem>_neighbors_3d.csv.
+        output_anndata: Output .h5ad. Default: <metadata stem>_neighbors_3d.h5ad.
+        n_jobs: Parallel workers for the per-cell distance transforms.
+        return_connection: If True, also return the open SQLite connection.
+        save_surfaces_pickle: Where to save the global surface mask used by the volume
+            step. Default: <db stem>_surfaces.pkl.
+        load_surfaces_pickle: Reuse a previously saved global surface mask.
+        save_graph_state_pickle: Where to save the full graph state. Default:
+            <db stem>_graph_state.pkl.
+
+    Returns:
+        (neighbor_table_df, adata, conn): the edge table as a DataFrame, the AnnData
+        object (None if anndata is unavailable), and the SQLite connection if
+        return_connection is True, otherwise None.
+
+    Note:
+        Distances are measured between voxel centres, so a cell directly adjacent to A
+        is at one voxel size (e.g. 0.28 um), and with anisotropic voxels a threshold
+        smaller than the z spacing adds no z layers to the dilation.
+    """
     print("=" * 60)
     print("InterSCellar: Surface-based Cell Neighbor Detection - 3D")
     print("=" * 60)
@@ -67,10 +113,14 @@ def find_cell_neighbors_3d(
     except Exception as e:
         raise ValueError(f"Error loading metadata CSV: {e}")
     
-    required_cols = [cell_id, cell_type, centroid_x, centroid_y, centroid_z]
+    required_cols = [cell_id, cell_type]
     missing_cols = [col for col in required_cols if col not in metadata_df.columns]
     if missing_cols:
-        raise ValueError(f"Missing required columns in metadata: {missing_cols}")
+        raise ValueError(
+            f"Missing required columns in metadata: {missing_cols}. "
+            f"Pass the right names with cell_id= / cell_type= (CLI: --cell-id / --cell-type). "
+            f"Available columns: {list(metadata_df.columns)}"
+        )
     
     step1_time = time.time() - step1_start
     print(f"Step 1 completed in {step1_time:.2f} seconds")
@@ -115,13 +165,9 @@ def find_cell_neighbors_3d(
             metadata_df=metadata_df,
             max_distance_um=max_distance_um,
             voxel_size_um=voxel_size_um,
-            centroid_prefilter_radius_um=centroid_prefilter_radius_um,
             db_path=db_path,
             cell_id=cell_id,
             cell_type=cell_type,
-            centroid_x=centroid_x,
-            centroid_y=centroid_y,
-            centroid_z=centroid_z,
             output_csv=output_csv,
             output_anndata=output_anndata,
             n_jobs=n_jobs,

@@ -45,6 +45,7 @@ dependencies = [
     "pandas>=1.3.0",
     "scipy>=1.7.0",
     "tqdm>=4.62.0",
+    "joblib>=1.0.0",
     "opencv-python>=4.5.0",
     "dask[array]>=2021.0.0",
     "matplotlib>=3.4.0",
@@ -71,6 +72,7 @@ all = [
 ]
 
 [project.scripts]
+find-cell-neighbors-3d = "interscellar.core.find_cell_neighbors_3d:main"
 interscellar-score-3d = "interscellar.core.calculate_interscellar_scores_3d_point:main"
 feature-extract-3d = "interscellar.core.calculate_interscellar_scores_3d_intensity:main"
 combine-volumes-3d = "interscellar.utils.combine_volumes_3d:main"

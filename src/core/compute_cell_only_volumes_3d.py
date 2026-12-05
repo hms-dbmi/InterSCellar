@@ -1,20 +1,3 @@
-"""Cell-only volumes: every cell minus all interscellar volumes, written slab by slab.
-
-A voxel keeps its cell label unless it lies in any interscellar volume, or, when a nuclei
-segmentation is given, in any nucleus. Only the union of the volumes matters here, so the
-result is the same for both pipelines:
-
-- absolute stores: the label array '0'.
-- adaptive stores: the 'interscellar_meshes' label grid. Overlapping pairs share voxels
-  there, but the union is still exact. When the store was written with --preview none
-  there is no grid, and the union is rebuilt from the lossless 'pair_volumes' archive.
-
-A pair's intracellular territories lie inside its own two cells and its corridor outside
-all cells, so the volume voxels removed from a cell are exactly those of the pairs that
-cell belongs to. The volume is processed in Z-slabs, one output chunk per slab, so slabs
-can be written by parallel workers without collisions and memory stays at a few slabs
-per worker regardless of dataset size.
-"""
 from __future__ import annotations
 
 import argparse
@@ -100,7 +83,6 @@ def _default_output_path(interscellar_zarr: str, nuclei_excluded: bool = False) 
 def _resolve_interscellar(
     path: str, key: Optional[str]
 ) -> Tuple[Any, str, str, Tuple[int, int, int]]:
-    """Returns (root, source, key, grid shape); source is 'grid' or 'archive'."""
     root = zarr.open(path, mode="r")
     has_archive = _ARCHIVE_GROUP in root and "pair_id" in root[_ARCHIVE_GROUP]
     has_grid = any(k in root for k in INTERSCELLAR_KEY_PREFERENCE)
@@ -147,7 +129,6 @@ def _init_worker(config: Dict[str, Any]) -> None:
 
 
 def _read_merged(array: Any, ranges: List[Tuple[int, int]]) -> List[np.ndarray]:
-    """Reads each [lo, hi) of a 1D array, merging nearby ranges into single reads."""
     order = sorted(range(len(ranges)), key=lambda i: ranges[i][0])
     out: List[Optional[np.ndarray]] = [None] * len(ranges)
     i = 0
@@ -232,12 +213,6 @@ def compute_cell_only_volumes(
     nuclei_key: Optional[str] = None,
     n_jobs: int = 1,
 ) -> Dict[str, Any]:
-    """Writes the cell-only volumes zarr and returns a summary.
-
-    The summary holds 'output_zarr', 'source' ('grid' or 'archive'), 'voxel_size_um'
-    (None when the interscellar store does not record it) and per-cell voxel counts
-    before ('cell_voxels_before') and after ('cell_voxels_after') the subtraction.
-    """
     _check_readable(cell_segmentation_zarr, "cell segmentation zarr")
     _check_readable(interscellar_zarr, "interscellar zarr")
     if nuclei_segmentation_zarr:

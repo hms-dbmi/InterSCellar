@@ -10,7 +10,6 @@ import skimage.measure
 sk_label = skimage.measure.label
 from scipy.ndimage import label, generate_binary_structure, binary_erosion, distance_transform_edt, find_objects
 from scipy.spatial.distance import pdist
-from scipy.spatial import cKDTree
 from scipy.ndimage import binary_dilation
 import cv2
 import csv
@@ -47,35 +46,6 @@ def get_bounding_boxes_3d(mask_3d: np.ndarray, unique_ids: set) -> dict:
         bbox[cell_id] = (slice(minz, maxz), slice(miny, maxy), slice(minx, maxx))
     return bbox
 
-def compute_bounding_box_with_halo(
-    surface_a: np.ndarray,
-    max_distance_um: float,
-    voxel_size_um: tuple
-) -> Tuple[slice, slice, slice]:
-    z_coords, y_coords, x_coords = np.where(surface_a)
-    
-    if len(z_coords) == 0:
-        return None
-    
-    min_z, max_z = z_coords.min(), z_coords.max() + 1
-    min_y, max_y = y_coords.min(), y_coords.max() + 1
-    min_x, max_x = x_coords.min(), x_coords.max() + 1
-    
-    pad_z = math.ceil(max_distance_um / voxel_size_um[0])
-    pad_y = math.ceil(max_distance_um / voxel_size_um[1])
-    pad_x = math.ceil(max_distance_um / voxel_size_um[2])
-    
-    min_z_pad = max(0, min_z - pad_z)
-    max_z_pad = max_z + pad_z + 1
-    min_y_pad = max(0, min_y - pad_y)
-    max_y_pad = max_y + pad_y + 1
-    min_x_pad = max(0, min_x - pad_x)
-    max_x_pad = max_x + pad_x + 1
-    
-    return (slice(min_z_pad, max_z_pad), 
-            slice(min_y_pad, max_y_pad), 
-            slice(min_x_pad, max_x_pad))
-
 def global_surface_26n(mask_3d: np.ndarray) -> np.ndarray:
     print("Computing global surface mask...")
     
@@ -98,6 +68,23 @@ def all_cell_bboxes(mask_3d: np.ndarray) -> Dict[int, Tuple[slice, slice, slice]
     print(f"Bounding boxes computed for {len(bboxes)} cells")
     return bboxes
 
+def compute_halo_bboxes(
+    mask_shape: Tuple[int, int, int],
+    all_bboxes: Dict[int, Tuple[slice, slice, slice]],
+    max_distance_um: float,
+    voxel_size_um: tuple
+) -> Dict[int, Tuple[slice, slice, slice]]:
+    # Pad each cell's bbox by ceil(max_distance_um / voxel) per axis, clipped to the volume,
+    # so every voxel within max_distance_um of the cell lies inside its padded box.
+    pads = [math.ceil(max_distance_um / v) for v in voxel_size_um]
+    halo = {}
+    for cid, bbox in all_bboxes.items():
+        halo[cid] = tuple(
+            slice(max(0, sl.start - pad), min(dim, sl.stop + pad))
+            for sl, pad, dim in zip(bbox, pads, mask_shape)
+        )
+    return halo
+
 def precompute_global_surface_and_halo_bboxes(
     mask_3d: np.ndarray, 
     max_distance_um: float,
@@ -110,23 +97,7 @@ def precompute_global_surface_and_halo_bboxes(
     all_bboxes = all_cell_bboxes(mask_3d)
     
     print("Pre-computing halo-extended bounding boxes...")
-    all_bboxes_with_halo = {}
-    
-    pad_z = math.ceil(max_distance_um / voxel_size_um[0])
-    pad_y = math.ceil(max_distance_um / voxel_size_um[1])
-    pad_x = math.ceil(max_distance_um / voxel_size_um[2])
-    
-    for cell_id, bbox in all_bboxes.items():
-        slice_z, slice_y, slice_x = bbox
-        
-        z_start = max(0, slice_z.start - pad_z)
-        z_stop = min(mask_3d.shape[0], slice_z.stop + pad_z)
-        y_start = max(0, slice_y.start - pad_y)
-        y_stop = min(mask_3d.shape[1], slice_y.stop + pad_y)
-        x_start = max(0, slice_x.start - pad_x)
-        x_stop = min(mask_3d.shape[2], slice_x.stop + pad_x)
-        
-        all_bboxes_with_halo[cell_id] = (slice(z_start, z_stop), slice(y_start, y_stop), slice(x_start, x_stop))
+    all_bboxes_with_halo = compute_halo_bboxes(mask_3d.shape, all_bboxes, max_distance_um, voxel_size_um)
     
     print(f"Pre-computed halo-extended bounding boxes for {len(all_bboxes_with_halo)} cells")
     print(f"Using only halo-extended bboxes for all operations")
@@ -134,33 +105,6 @@ def precompute_global_surface_and_halo_bboxes(
     return global_surface, all_bboxes_with_halo, all_bboxes
 
 ## Surface-based neighbor identification
-
-def cell_neighbor_candidate_centroid_distance_kdtree(conn: sqlite3.Connection, 
-                                                   cell_id: int,
-                                                   radius_um: float = 75.0,
-                                                   voxel_size_um: tuple = (0.56, 0.28, 0.28)) -> Set[int]:
-    from scipy.spatial import cKDTree
-    
-    if isinstance(cell_id, np.ndarray):
-        cell_id = int(cell_id.ravel()[0])
-    else:
-        cell_id = int(cell_id)
-
-    metadata_df = get_cells_dataframe(conn)
-
-    if cell_id not in metadata_df['cell_id'].values:
-        raise ValueError(f"Cell ID {cell_id} not found in database")
-
-    coords = metadata_df[['centroid_z', 'centroid_y', 'centroid_x']].values
-    scaled_coords = coords * np.array(voxel_size_um)
-    kdtree = cKDTree(scaled_coords)
-
-    target_idx = metadata_df.index[metadata_df['cell_id'] == cell_id][0]
-    target_point = scaled_coords[target_idx]
-    indices = kdtree.query_ball_point(target_point, r=radius_um)
-    candidate_neighbor_ids = set(metadata_df.iloc[i]['cell_id'] for i in indices if metadata_df.iloc[i]['cell_id'] != cell_id)
-
-    return candidate_neighbor_ids
 
 def find_touching_neighbors_direct_adjacency(mask_3d: np.ndarray, all_bboxes: dict, n_jobs: int = 1) -> set:
     import numpy as np
@@ -219,268 +163,135 @@ def find_all_neighbors_by_surface_distance_3d(
     metadata_df: pd.DataFrame,
     max_distance_um: float = 0.5,
     voxel_size_um: tuple = (0.56, 0.28, 0.28),
-    centroid_prefilter_radius_um: float = 75.0,
+    cell_id: str = 'CellID',
+    cell_type: str = 'phenotype',
     n_jobs: int = 1
 ) -> pd.DataFrame:
-    required_cols = ['CellID', 'phenotype', 'Z_centroid', 'Y_centroid', 'X_centroid']
-    missing_cols = [col for col in required_cols if col not in metadata_df.columns]
-    if missing_cols:
-        raise ValueError(f"Missing required columns in metadata: {missing_cols}")
-    
-    cell_type_map = dict(zip(metadata_df['CellID'], metadata_df['phenotype']))
-    
-    print(f"Step 1: Finding touching cells...")
-    touching_pairs = find_touching_neighbors_direct_adjacency(mask_3d, n_jobs)
-    
-    neighbor_data = []
-    for cell_a_id, cell_b_id in touching_pairs:
-        cell_a_type = cell_type_map.get(cell_a_id, 'Unknown')
-        cell_b_type = cell_type_map.get(cell_b_id, 'Unknown')
-        
-        neighbor_data.append({
-            'cell_a_id': cell_a_id,
-            'cell_b_id': cell_b_id,
-            'cell_a_type': cell_a_type,
-            'cell_b_type': cell_b_type,
-            'surface_distance_um': 0.0  # Touching cells have distance = 0
-        })
-    
-    touching_count = len(neighbor_data)
-    print(f"Found {touching_count} touching neighbor pairs")
-    
-    if max_distance_um == 0.0:
-        print(f"Returning only touching cells (max_distance_um = 0.0)")
-        neighbor_df = pd.DataFrame(neighbor_data)
-        return neighbor_df
-    
-    print(f"Step 2: Finding non-touching neighbors within {max_distance_um} μm...")
-    print(f"Using centroid pre-filter radius: {centroid_prefilter_radius_um} μm")
-    
-    from joblib import Parallel, delayed
-    
-    centroids = metadata_df[['Z_centroid', 'Y_centroid', 'X_centroid']].values
-    scaled_centroids = centroids * np.array(voxel_size_um)
-    kdtree = cKDTree(scaled_centroids)
-    cell_ids = metadata_df['CellID'].values
-    
-    touching_pairs_set = touching_pairs
-    
-    def process_cell_pair(cell_a_idx):
-        cell_a_id = cell_ids[cell_a_idx]
-        cell_a_centroid = scaled_centroids[cell_a_idx]
-        
-        candidate_indices = kdtree.query_ball_point(
-            cell_a_centroid, 
-            r=centroid_prefilter_radius_um
+    # Same neighbor definition as build_cell_graph_database_3d (face-adjacent touching
+    # pairs + EDT-shell near-neighbors), returned as a DataFrame without a database.
+    cells_df = _cells_from_metadata(metadata_df, cell_id, cell_type)
+    cell_type_map = dict(zip(cells_df['cell_id'], cells_df['cell_type']))
+
+    print("Step 1: Finding touching cells...")
+    touching_pairs = find_touching_neighbors_direct_adjacency(mask_3d, None, n_jobs)
+    rows = [
+        {
+            'cell_id_a': a,
+            'cell_id_b': b,
+            'cell_type_a': cell_type_map.get(a, 'Unknown'),
+            'cell_type_b': cell_type_map.get(b, 'Unknown'),
+            'surface_distance_um': 0.0,
+            'neighbor_type': 'touching',
+        }
+        for a, b in sorted(touching_pairs)
+    ]
+    print(f"Found {len(rows)} touching neighbor pairs")
+
+    if max_distance_um > 0.0:
+        print(f"Step 2: Finding additional neighbors within {max_distance_um} μm...")
+        halo = compute_halo_bboxes(mask_3d.shape, all_cell_bboxes(mask_3d), max_distance_um, voxel_size_um)
+        rows += find_near_neighbors_by_surface_dilation_3d(
+            mask_3d, cells_df['cell_id'].tolist(), voxel_size_um, max_distance_um, cells_df,
+            halo, exclude_pairs=touching_pairs, n_jobs=n_jobs
         )
-        
-        neighbors = []
-        for cell_b_idx in candidate_indices:
-            if cell_b_idx <= cell_a_idx:  # Avoid duplicate pairs
-                continue
-                
-            cell_b_id = cell_ids[cell_b_idx]
-            
-            if (cell_a_id, cell_b_id) in touching_pairs_set or (cell_b_id, cell_a_id) in touching_pairs_set:
-                continue # Skip pair if already touching
-            
-            try:
-                distance = compute_surface_to_surface_distance_3d(
-                    mask_3d, cell_a_id, cell_b_id, voxel_size_um, max_distance_um
-                )
-                
-                if distance <= max_distance_um:
-                    neighbors.append({
-                        'cell_a_id': cell_a_id,
-                        'cell_b_id': cell_b_id,
-                        'cell_a_type': metadata_df.iloc[cell_a_idx]['phenotype'],
-                        'cell_b_type': metadata_df.iloc[cell_b_idx]['phenotype'],
-                        'surface_distance_um': distance
-                    })
-            except Exception as e:
-                print(f"Error computing distance for pair ({cell_a_id}, {cell_b_id}): {e}")
-                continue
-        
-        return neighbors
-    
-    # Optimization: parallel processing
-    print(f"Processing {len(cell_ids)} cells for non-touching neighbors...")
-    results = Parallel(n_jobs=n_jobs)(
-        delayed(process_cell_pair)(i) for i in tqdm(range(len(cell_ids)), desc="Finding non-touching neighbors...")
-    )
-    
-    for cell_neighbors in results:
-        neighbor_data.extend(cell_neighbors)
-    
-    neighbor_df = pd.DataFrame(neighbor_data)
-    
-    total_count = len(neighbor_df)
-    non_touching_count = total_count - touching_count
-    
-    print(f"Neighbor detection complete:")
-    print(f"  - Touching neighbors: {touching_count}")
-    print(f"  - Non-touching neighbors within {max_distance_um} μm: {non_touching_count}")
-    print(f"  - Total neighbors: {total_count}")
-    
-    if non_touching_count > 0:
-        non_touching_df = neighbor_df[neighbor_df['surface_distance_um'] > 0.0]
-        print(f"Distance statistics for non-touching neighbors:")
-        print(f"  Min distance: {non_touching_df['surface_distance_um'].min():.3f} μm")
-        print(f"  Max distance: {non_touching_df['surface_distance_um'].max():.3f} μm")
-        print(f"  Mean distance: {non_touching_df['surface_distance_um'].mean():.3f} μm")
-    
-    return neighbor_df
+    else:
+        print("Returning only touching cells (max_distance_um = 0.0)")
+
+    return pd.DataFrame(rows, columns=[
+        'cell_id_a', 'cell_id_b', 'cell_type_a', 'cell_type_b', 'surface_distance_um', 'neighbor_type'
+    ])
 
 ## Surface-to-surface distance computation
 
-def compute_surface_to_surface_distance_3d(
-    mask_3d: np.ndarray, 
-    cell_a_id: int, 
-    cell_b_id: int, 
+def _near_neighbors_in_dilated_shell(
+    mask_3d: np.ndarray,
+    cell_a_id: int,
+    crop_slice: Tuple[slice, slice, slice],
     voxel_size_um: tuple,
-    max_distance_um: float = float('inf')
-) -> float:
-    mask_a = (mask_3d == cell_a_id)
-    mask_b = (mask_3d == cell_b_id)
-    
-    if not mask_a.any() or not mask_b.any():
-        return float('inf')
-    
-    surface_a = mask_a & ~binary_erosion(mask_a)
-    surface_b = mask_b & ~binary_erosion(mask_b)
-    
-    if not surface_a.any() or not surface_b.any():
-        return float('inf')
-    
-    bbox_with_halo = compute_bounding_box_with_halo(surface_a, max_distance_um, voxel_size_um)
-    
-    if bbox_with_halo is None:
-        return float('inf')
-    
-    slice_z, slice_y, slice_x = bbox_with_halo
-    surface_a_crop = surface_a[slice_z, slice_y, slice_x]
-    surface_b_crop = surface_b[slice_z, slice_y, slice_x]
-    
-    if not surface_b_crop.any():
-        return float('inf')
-    
-    dist_transform_crop = distance_transform_edt(~surface_a_crop, sampling=voxel_size_um)
-    
-    min_distance = dist_transform_crop[surface_b_crop].min()
-    return min_distance
+    max_distance_um: float
+) -> List[Tuple[int, int, float]]:
+    # Shape-preserving dilation of cell A by max_distance_um:
+    #   D(p) = min_{q in cell A} ||p - q||   (EDT from cell A, physical units)
+    #   shell = {p : 0 < D(p) <= max_distance_um}
+    # Every labelled cell with at least one voxel in the shell is a neighbour of A,
+    # and its surface distance is the minimum D over its voxels in the shell.
+    # crop_slice is A's bbox padded by ceil(max_distance_um / voxel) per axis, so the
+    # whole shell lies inside the crop and the cropped EDT is exact there.
+    mask_crop = np.asarray(mask_3d[crop_slice])
+    cell_a = (mask_crop == cell_a_id)
+    if not cell_a.any():
+        return []
 
-def compute_surface_distances_batch_3d(
-    global_surface: np.ndarray,
-    cell_pairs: List[Tuple[int, int]],
+    dist = distance_transform_edt(~cell_a, sampling=voxel_size_um)
+    shell = (dist <= max_distance_um) & ~cell_a & (mask_crop != 0)
+    if not shell.any():
+        return []
+
+    labels_in_shell = mask_crop[shell]
+    dists_in_shell = dist[shell]
+    neighbor_ids, inverse = np.unique(labels_in_shell, return_inverse=True)
+    min_dists = np.full(neighbor_ids.shape, np.inf)
+    np.minimum.at(min_dists, inverse, dists_in_shell)
+
+    return [(int(cell_a_id), int(b), float(d)) for b, d in zip(neighbor_ids, min_dists)]
+
+def find_near_neighbors_by_surface_dilation_3d(
+    mask_3d: np.ndarray,
+    cell_ids: List[int],
     voxel_size_um: tuple,
     max_distance_um: float,
     cells_df: pd.DataFrame,
-    mask_3d: np.ndarray,
     all_bboxes_with_halo: Dict[int, Tuple[slice, slice, slice]],
+    exclude_pairs: Optional[Set[Tuple[int, int]]] = None,
     n_jobs: int = 1
 ) -> List[Dict[str, Any]]:
-    from collections import defaultdict
     from joblib import Parallel, delayed
-    
-    print("Computing surface distances for unique crop regions...")
-    print(f"Processing {len(cell_pairs)} cell pairs with max_distance_um = {max_distance_um}")
-    
-    print("Step 1: Identifying unique crop regions...")
-    unique_crops = set()
-    cell_to_crop_tuple = {}
-    
-    for cell_a_id, cell_b_id in cell_pairs:
-        if cell_a_id in all_bboxes_with_halo:
-            crop_slice = all_bboxes_with_halo[cell_a_id]
-            crop_tuple = (crop_slice[0].start, crop_slice[0].stop, 
-                         crop_slice[1].start, crop_slice[1].stop,
-                         crop_slice[2].start, crop_slice[2].stop)
-            unique_crops.add(crop_tuple)
-            cell_to_crop_tuple[cell_a_id] = crop_tuple
-    
-    total_cells = len(set(pair[0] for pair in cell_pairs if pair[0] in all_bboxes_with_halo))
-    print(f"Found {len(unique_crops)} unique crop regions")
-    
-    print(f"Step 2: Computing EDTs for {len(unique_crops)} unique crop regions...")
-    crop_edts = {}
-    
-    def compute_crop_edt(crop_tuple):
-        z_start, z_stop, y_start, y_stop, x_start, x_stop = crop_tuple
-        crop_slice = (slice(z_start, z_stop), slice(y_start, y_stop), slice(x_start, x_stop))
-        
-        mask_crop = mask_3d[crop_slice]
-        global_surface_crop = global_surface[crop_slice]
-        
 
-        dist_transform = distance_transform_edt(~global_surface_crop, sampling=voxel_size_um)
-        return crop_tuple, dist_transform, mask_crop, global_surface_crop
-    
+    exclude_pairs = exclude_pairs or set()
+    source_ids = [int(c) for c in cell_ids if int(c) in all_bboxes_with_halo]
+    print(f"Dilating {len(source_ids)} cells by {max_distance_um} μm (EDT, shape-preserving)...")
+
+    pbar = tqdm(source_ids, desc="EDT dilation of each cell surface",
+                unit="cells", ncols=100, leave=True, mininterval=0.1, maxinterval=1.0)
+    task = lambda a: _near_neighbors_in_dilated_shell(
+        mask_3d, a, all_bboxes_with_halo[a], voxel_size_um, max_distance_um)
+
     if n_jobs == 1:
-        # Sequential EDT computation
-        pbar = tqdm(unique_crops, desc="Computing EDTs for unique crop regions", 
-                   unit="crops", ncols=100, leave=True, mininterval=0.1, maxinterval=1.0)
-        for crop_tuple in pbar:
-            crop_tuple, dist_transform, mask_crop, global_surface_crop = compute_crop_edt(crop_tuple)
-            crop_edts[crop_tuple] = {
-                'dist_transform': dist_transform,
-                'mask_crop': mask_crop,
-                'global_surface_crop': global_surface_crop
-            }
+        per_cell = [task(a) for a in pbar]
     else:
-        # Parallel EDT computation
-        print(f"Computing EDTs with {n_jobs} parallel jobs...")
-        pbar = tqdm(unique_crops, desc="Computing EDTs for unique crop regions in parallel", 
-                   unit="crops", ncols=100, leave=True, mininterval=0.1, maxinterval=1.0)
-        results_list = Parallel(n_jobs=n_jobs)(
-            delayed(compute_crop_edt)(crop_tuple) 
-            for crop_tuple in pbar
+        print(f"Using {n_jobs} parallel jobs...")
+        per_cell = Parallel(n_jobs=n_jobs)(
+            delayed(_near_neighbors_in_dilated_shell)(
+                mask_3d, a, all_bboxes_with_halo[a], voxel_size_um, max_distance_um)
+            for a in pbar
         )
-        
-        for crop_tuple, dist_transform, mask_crop, global_surface_crop in results_list:
-            crop_edts[crop_tuple] = {
-                'dist_transform': dist_transform,
-                'mask_crop': mask_crop,
-                'global_surface_crop': global_surface_crop
-            }
-    
-    print(f"Completed EDT computations for all {len(crop_edts)} unique crop regions")
-    
-    print("Step 3: Extracting surface-surface distances for all cell pairs...")
-    results = []
+
+    # Each pair is seen from both sides (A's shell reaches B and B's reaches A).
+    # The two EDT minima agree up to discretisation; keep the smaller one.
+    # Only keep edges between cells that are nodes (present in the metadata).
+    valid_ids = set(int(c) for c in cell_ids)
+    best: Dict[Tuple[int, int], float] = {}
+    for cell_results in per_cell:
+        for a, b, d in cell_results:
+            key = (min(a, b), max(a, b))
+            if b not in valid_ids or key in exclude_pairs:
+                continue
+            if d < best.get(key, np.inf):
+                best[key] = d
+
     cell_type_map = dict(zip(cells_df['cell_id'], cells_df['cell_type']))
-    
-    pbar = tqdm(cell_pairs, desc="Extracting distances from pre-computed EDTs", 
-               unit="pairs", ncols=100, leave=True, mininterval=0.1, maxinterval=1.0)
-    
-    for cell_a_id, cell_b_id in pbar:
-        if cell_a_id not in cell_to_crop_tuple:
-            continue
-            
-        crop_tuple = cell_to_crop_tuple[cell_a_id]
-        crop_data = crop_edts[crop_tuple]
-        
-        dist_transform = crop_data['dist_transform']
-        mask_crop = crop_data['mask_crop']
-        global_surface_crop = crop_data['global_surface_crop']
-        
-        surface_a_indices = (mask_crop == cell_a_id) & global_surface_crop
-        surface_b_indices = (mask_crop == cell_b_id) & global_surface_crop
-        
-        if surface_a_indices.any() and surface_b_indices.any():
-            min_distance = dist_transform[surface_b_indices].min()
-            
-            if min_distance <= max_distance_um:
-                results.append({
-                    'cell_id_a': cell_a_id,
-                    'cell_id_b': cell_b_id,
-                    'cell_type_a': cell_type_map.get(cell_a_id, 'Unknown'),
-                    'cell_type_b': cell_type_map.get(cell_b_id, 'Unknown'),
-                    'surface_distance_um': min_distance
-                })
-        
-        if pbar.n % 1000 == 0:  # Update every 1000 iterations
-            pbar.refresh()
-    
+    results = [
+        {
+            'cell_id_a': a,
+            'cell_id_b': b,
+            'cell_type_a': cell_type_map.get(a, 'Unknown'),
+            'cell_type_b': cell_type_map.get(b, 'Unknown'),
+            'surface_distance_um': d,
+            'neighbor_type': 'near',
+        }
+        for (a, b), d in sorted(best.items())
+    ]
+
     print(f"Found {len(results)} near-neighbor pairs within {max_distance_um} μm")
     return results
 
@@ -497,10 +308,7 @@ def create_graph_database(db_path: str = 'cell_neighbor_pair_graph.db') -> sqlit
     cursor.execute("""
     CREATE TABLE cells (
         cell_id INTEGER PRIMARY KEY,
-        cell_type TEXT,
-        centroid_x REAL,
-        centroid_y REAL,
-        centroid_z REAL
+        cell_type TEXT
     )
     """)
     
@@ -512,6 +320,7 @@ def create_graph_database(db_path: str = 'cell_neighbor_pair_graph.db') -> sqlit
         cell_id_b INTEGER,
         cell_type_a TEXT,
         cell_type_b TEXT,
+        neighbor_type TEXT,
         FOREIGN KEY(cell_id_a) REFERENCES cells(cell_id),
         FOREIGN KEY(cell_id_b) REFERENCES cells(cell_id),
         UNIQUE(cell_id_a, cell_id_b)
@@ -519,12 +328,12 @@ def create_graph_database(db_path: str = 'cell_neighbor_pair_graph.db') -> sqlit
     """)
     
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_cells_cell_type ON cells(cell_type)")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_cells_centroid ON cells(centroid_x, centroid_y, centroid_z)")
     
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_neighbors_cell_a ON neighbors(cell_id_a)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_neighbors_cell_b ON neighbors(cell_id_b)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_neighbors_cell_types ON neighbors(cell_type_a, cell_type_b)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_neighbors_unique_pair ON neighbors(cell_id_a, cell_id_b)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_neighbors_neighbor_type ON neighbors(neighbor_type)")
     
     conn.commit()
     return conn
@@ -532,7 +341,7 @@ def create_graph_database(db_path: str = 'cell_neighbor_pair_graph.db') -> sqlit
 
 def renumber_neighbors_pair_ids_sequential(conn: sqlite3.Connection) -> None:
     df = pd.read_sql_query(
-        "SELECT cell_id_a, cell_id_b, cell_type_a, cell_type_b FROM neighbors ORDER BY pair_id",
+        "SELECT cell_id_a, cell_id_b, cell_type_a, cell_type_b, neighbor_type FROM neighbors ORDER BY pair_id",
         conn,
     )
     if len(df) == 0:
@@ -544,40 +353,71 @@ def renumber_neighbors_pair_ids_sequential(conn: sqlite3.Connection) -> None:
             df["cell_id_b"].astype(int),
             df["cell_type_a"],
             df["cell_type_b"],
+            df["neighbor_type"],
         )
     )
     cursor = conn.cursor()
     cursor.execute("DELETE FROM neighbors")
     cursor.executemany(
-        "INSERT INTO neighbors (pair_id, cell_id_a, cell_id_b, cell_type_a, cell_type_b) VALUES (?,?,?,?,?)",
+        "INSERT INTO neighbors (pair_id, cell_id_a, cell_id_b, cell_type_a, cell_type_b, neighbor_type) VALUES (?,?,?,?,?,?)",
         rows,
     )
     conn.commit()
     print(f"Renumbered neighbors.pair_id to contiguous 1..{len(df)}")
 
+def _cells_from_metadata(metadata_df: pd.DataFrame, cell_id: str, cell_type: str,
+                         extra_cols: Optional[Dict[str, str]] = None) -> pd.DataFrame:
+    # Select the user-named ID / type columns and rename them to cell_id / cell_type.
+    extra_cols = extra_cols or {}
+    source_cols = [cell_id, cell_type] + list(extra_cols)
+    missing_cols = [col for col in source_cols if col not in metadata_df.columns]
+    if missing_cols:
+        raise ValueError(
+            f"Missing required columns in metadata: {missing_cols}. "
+            f"Available columns: {list(metadata_df.columns)}"
+        )
+
+    cells_data = metadata_df[source_cols].copy()
+    cells_data.columns = ['cell_id', 'cell_type'] + list(extra_cols.values())
+
+    # Rows without a cell ID (e.g. a trailing blank/summary row in the CSV) cannot be
+    # matched to a mask label; drop them and store IDs as integers like the mask labels.
+    missing_id = cells_data['cell_id'].isna()
+    if missing_id.any():
+        print(f"Warning: dropping {int(missing_id.sum())} metadata row(s) with no '{cell_id}' value")
+        cells_data = cells_data[~missing_id]
+    try:
+        cells_data['cell_id'] = cells_data['cell_id'].astype(np.int64)
+    except (ValueError, TypeError):
+        raise ValueError(
+            f"Column '{cell_id}' must hold the integer labels used in the segmentation mask; "
+            f"got values like {cells_data['cell_id'].head(3).tolist()}"
+        )
+    return cells_data
+
 def populate_cells_table(conn: sqlite3.Connection, metadata_df: pd.DataFrame, 
                         cell_id: str = 'CellID', 
                         cell_type: str = 'phenotype',
-                        centroid_x: str = 'X_centroid',
-                        centroid_y: str = 'Y_centroid', 
-                        centroid_z: str = 'Z_centroid') -> None:
-    required_cols = [cell_id, cell_type, centroid_x, centroid_y, centroid_z]
-    missing_cols = [col for col in required_cols if col not in metadata_df.columns]
-    if missing_cols:
-        raise ValueError(f"Missing required columns in metadata: {missing_cols}")
-    
-    cells_data = metadata_df[[cell_id, cell_type, centroid_x, centroid_y, centroid_z]].copy()    
-    cells_data.columns = ['cell_id', 'cell_type', 'centroid_x', 'centroid_y', 'centroid_z']
+                        centroid_x: Optional[str] = None,
+                        centroid_y: Optional[str] = None, 
+                        centroid_z: Optional[str] = None) -> None:
+    # Centroid columns are stored only when given (the centroid-sphere graph needs them;
+    # the surface-based graph does not).
+    extra = {}
+    for src, dst in ((centroid_x, 'centroid_x'), (centroid_y, 'centroid_y'), (centroid_z, 'centroid_z')):
+        if src is not None:
+            extra[src] = dst
+    cells_data = _cells_from_metadata(metadata_df, cell_id, cell_type, extra)
 
     cells_data.to_sql('cells', conn, if_exists='replace', index=False)
-    print(f"Populated cells table with {len(cells_data)} cells using unified column names")
+    print(f"Populated cells table with {len(cells_data)} cells (columns: {', '.join(cells_data.columns)})")
 
 def get_cells_dataframe(conn: sqlite3.Connection) -> pd.DataFrame:
     return pd.read_sql_query("SELECT * FROM cells", conn)
 
 def query_cell_type_pairs(conn: sqlite3.Connection, cell_type_a: str, cell_type_b: str) -> pd.DataFrame:
     query = f"""
-    SELECT pair_id, cell_id_a, cell_id_b, cell_type_a, cell_type_b
+    SELECT pair_id, cell_id_a, cell_id_b, cell_type_a, cell_type_b, neighbor_type
     FROM neighbors
     WHERE (cell_type_a = '{cell_type_a}' AND cell_type_b = '{cell_type_b}')
        OR (cell_type_a = '{cell_type_b}' AND cell_type_b = '{cell_type_a}')
@@ -810,13 +650,11 @@ def export_to_duckdb(conn: sqlite3.Connection, output_file: str = 'cell_neighbor
         duckdb_conn.execute("""
             CREATE TABLE cells (
                 cell_id INTEGER PRIMARY KEY,
-                cell_type VARCHAR,
-                centroid_x DOUBLE,
-                centroid_y DOUBLE,
-                centroid_z DOUBLE
+                cell_type VARCHAR
             )
         """)
 
+        df_cells = df_cells[['cell_id', 'cell_type']]
         duckdb_conn.register("df_cells", df_cells)
         duckdb_conn.execute("INSERT INTO cells SELECT * FROM df_cells")
         duckdb_conn.execute("""
@@ -826,6 +664,7 @@ def export_to_duckdb(conn: sqlite3.Connection, output_file: str = 'cell_neighbor
                 cell_id_b INTEGER,
                 cell_type_a VARCHAR,
                 cell_type_b VARCHAR,
+                neighbor_type VARCHAR,
                 FOREIGN KEY (cell_id_a) REFERENCES cells(cell_id),
                 FOREIGN KEY (cell_id_b) REFERENCES cells(cell_id)
             )
@@ -840,15 +679,12 @@ def export_to_duckdb(conn: sqlite3.Connection, output_file: str = 'cell_neighbor
             SELECT 
                 c.cell_id,
                 c.cell_type,
-                c.centroid_x,
-                c.centroid_y,
-                c.centroid_z,
                 COUNT(n1.cell_id_b) + COUNT(n2.cell_id_a) as total_neighbors,
                 COUNT(DISTINCT n1.cell_id_b) + COUNT(DISTINCT n2.cell_id_a) as unique_neighbors
             FROM cells c
             LEFT JOIN neighbors n1 ON c.cell_id = n1.cell_id_a
             LEFT JOIN neighbors n2 ON c.cell_id = n2.cell_id_b
-            GROUP BY c.cell_id, c.cell_type, c.centroid_x, c.centroid_y, c.centroid_z
+            GROUP BY c.cell_id, c.cell_type
         """)
 
         duckdb_conn.execute("""
@@ -861,30 +697,6 @@ def export_to_duckdb(conn: sqlite3.Connection, output_file: str = 'cell_neighbor
             FROM neighbors
             GROUP BY cell_type_a, cell_type_b
             ORDER BY interaction_count DESC
-        """)
-
-        duckdb_conn.execute("""
-            CREATE VIEW spatial_analysis AS
-            SELECT 
-                n.pair_id,
-                n.cell_id_a,
-                n.cell_id_b,
-                n.cell_type_a,
-                n.cell_type_b,
-                c1.centroid_x as x_a,
-                c1.centroid_y as y_a,
-                c1.centroid_z as z_a,
-                c2.centroid_x as x_b,
-                c2.centroid_y as y_b,
-                c2.centroid_z as z_b,
-                SQRT(
-                    POWER(c1.centroid_x - c2.centroid_x, 2) +
-                    POWER(c1.centroid_y - c2.centroid_y, 2) +
-                    POWER(c1.centroid_z - c2.centroid_z, 2)
-                ) as euclidean_distance
-            FROM neighbors n
-            JOIN cells c1 ON n.cell_id_a = c1.cell_id
-            JOIN cells c2 ON n.cell_id_b = c2.cell_id
         """)
 
         duckdb_conn.execute("""
@@ -915,7 +727,7 @@ def export_to_duckdb(conn: sqlite3.Connection, output_file: str = 'cell_neighbor
         print("\nExample DuckDB queries:")
         print("1. Cell connectivity: SELECT * FROM cell_connectivity ORDER BY total_neighbors DESC LIMIT 10")
         print("2. Cell type interactions: SELECT * FROM cell_type_interactions")
-        print("3. Spatial analysis: SELECT * FROM spatial_analysis WHERE euclidean_distance < 10 LIMIT 10")
+        print("3. Touching vs near pairs: SELECT neighbor_type, COUNT(*) FROM neighbors GROUP BY neighbor_type")
         print("4. Graph statistics: SELECT * FROM metadata")
     except Exception as e:
         print(
@@ -969,13 +781,9 @@ def build_cell_graph_database_3d(
     metadata_df: pd.DataFrame,
     max_distance_um: float = 0.5,
     voxel_size_um: tuple = (0.56, 0.28, 0.28),
-    centroid_prefilter_radius_um: float = 75.0,
     db_path: str = 'cell_neighbor_pair_graph.db',
     cell_id: str = 'CellID',
     cell_type: str = 'phenotype',
-    centroid_x: str = 'X_centroid',
-    centroid_y: str = 'Y_centroid',
-    centroid_z: str = 'Z_centroid',
     n_jobs: int = 1,
     save_surfaces_pickle: str = None,
     load_surfaces_pickle: str = None,
@@ -985,17 +793,10 @@ def build_cell_graph_database_3d(
     
     print(f"Building cell neighbor graph – use bounding box optimization")
     print(f"Max distance threshold: {max_distance_um} μm")
-    print(f"Centroid pre-filter radius: {centroid_prefilter_radius_um} μm")
-    print(f"Using 26-neighborhood global surface + bounding box cropping for surface extraction")
-    print(f"Using cropped EDT computation with A-bbox+halo and reuse for A's B's")
+    print(f"Near-neighbors: EDT dilation of each cell by {max_distance_um} μm within its bbox + halo")
     
     conn = create_graph_database(db_path)
-    populate_cells_table(conn, metadata_df, 
-                        cell_id=cell_id,
-                        cell_type=cell_type,
-                        centroid_x=centroid_x,
-                        centroid_y=centroid_y,
-                        centroid_z=centroid_z)
+    populate_cells_table(conn, metadata_df, cell_id=cell_id, cell_type=cell_type)
     
     cells_df = get_cells_dataframe(conn)
     cell_ids = cells_df['cell_id'].values.tolist()
@@ -1004,68 +805,11 @@ def build_cell_graph_database_3d(
         print(f"Loading pre-computed global surface from: {load_surfaces_pickle}")
         global_surface = load_surfaces_from_pickle(load_surfaces_pickle)
         all_bboxes = all_cell_bboxes(mask_3d)
-        all_bboxes_with_halo = {}
-        pad_z = math.ceil(max_distance_um / voxel_size_um[0])
-        pad_y = math.ceil(max_distance_um / voxel_size_um[1])
-        pad_x = math.ceil(max_distance_um / voxel_size_um[2])
-        for cell_id, bbox in all_bboxes.items():
-            slice_z, slice_y, slice_x = bbox
-            z_start = max(0, slice_z.start - pad_z)
-            z_stop = min(mask_3d.shape[0], slice_z.stop + pad_z)
-            y_start = max(0, slice_y.start - pad_y)
-            y_stop = min(mask_3d.shape[1], slice_y.stop + pad_y)
-            x_start = max(0, slice_x.start - pad_x)
-            x_stop = min(mask_3d.shape[2], slice_x.stop + pad_x)
-            all_bboxes_with_halo[cell_id] = (slice(z_start, z_stop), slice(y_start, y_stop), slice(x_start, x_stop))
+        all_bboxes_with_halo = compute_halo_bboxes(mask_3d.shape, all_bboxes, max_distance_um, voxel_size_um)
     else:
         print("Pre-computing global surface and halo-extended bounding boxes...")
         global_surface, all_bboxes_with_halo, all_bboxes = precompute_global_surface_and_halo_bboxes(mask_3d, max_distance_um, voxel_size_um)
     
-    centroids = cells_df[['centroid_z', 'centroid_y', 'centroid_x']].values
-    scaled_centroids = centroids * np.array(voxel_size_um)
-    kdtree = cKDTree(scaled_centroids)
-    
-    def find_candidate_pairs_for_cell(cell_idx):
-        cell_id = cell_ids[cell_idx]
-        cell_centroid = scaled_centroids[cell_idx]
-        
-        candidate_indices = kdtree.query_ball_point(
-            cell_centroid, 
-            r=centroid_prefilter_radius_um
-        )
-        
-        pairs = []
-        for candidate_idx in candidate_indices:
-            candidate_id = cell_ids[candidate_idx]
-            if candidate_idx > cell_idx:
-                pairs.append((cell_id, candidate_id))
-        
-        return pairs
-    
-    print("Finding candidate pairs using centroid pre-filtering...")
-    all_candidate_pairs = []
-    
-    if n_jobs == 1:
-        # Sequential processing
-        pbar = tqdm(range(len(cell_ids)), desc="Finding candidate pairs", 
-                   unit="cells", ncols=100, leave=True, mininterval=0.1, maxinterval=1.0)
-        for cell_idx in pbar:
-            pairs = find_candidate_pairs_for_cell(cell_idx)
-            all_candidate_pairs.extend(pairs)
-            if pbar.n % 10 == 0:  # Update every 10 iterations
-                pbar.refresh()
-    else:
-        # Parallel processing
-        pbar = tqdm(range(len(cell_ids)), desc="Finding candidate pairs", 
-                   unit="cells", ncols=100, leave=True, mininterval=0.1, maxinterval=1.0)
-        results = Parallel(n_jobs=n_jobs)(
-            delayed(find_candidate_pairs_for_cell)(cell_idx) 
-            for cell_idx in pbar
-        )
-        for pairs in results:
-            all_candidate_pairs.extend(pairs)
-    
-    print(f"Found {len(all_candidate_pairs)} candidate pairs")
     
     # Hybrid approach: touching cells + near-neighbors
     print("Hybrid approach: touching cells (6-connectivity) + near-neighbors...")
@@ -1083,7 +827,8 @@ def build_cell_graph_database_3d(
             'cell_id_a': cell_a_id,
             'cell_id_b': cell_b_id,
             'cell_type_a': cell_a_type,
-            'cell_type_b': cell_b_type
+            'cell_type_b': cell_b_type,
+            'neighbor_type': 'touching'
         })
     
     touching_count = len(touching_neighbor_data)
@@ -1092,17 +837,9 @@ def build_cell_graph_database_3d(
     if max_distance_um > 0.0:
         print(f"Step 2: Finding additional neighbors within {max_distance_um} μm...")
         
-        touching_pairs_set = touching_pairs
-        
-        non_touching_candidates = []
-        for cell_a_id, cell_b_id in all_candidate_pairs:
-            if (cell_a_id, cell_b_id) not in touching_pairs_set and (cell_b_id, cell_a_id) not in touching_pairs_set:
-                non_touching_candidates.append((cell_a_id, cell_b_id))
-        
-        print(f"Processing {len(non_touching_candidates)} non-touching candidate pairs...")
-        
-        near_neighbor_pairs = compute_surface_distances_batch_3d(
-            global_surface, non_touching_candidates, voxel_size_um, max_distance_um, cells_df, mask_3d, all_bboxes_with_halo, n_jobs
+        near_neighbor_pairs = find_near_neighbors_by_surface_dilation_3d(
+            mask_3d, cell_ids, voxel_size_um, max_distance_um, cells_df,
+            all_bboxes_with_halo, exclude_pairs=touching_pairs, n_jobs=n_jobs
         )
         
         neighbor_pairs = touching_neighbor_data + near_neighbor_pairs
@@ -1133,13 +870,14 @@ def build_cell_graph_database_3d(
                 n["cell_id_b"],
                 n["cell_type_a"],
                 n["cell_type_b"],
+                n["neighbor_type"],
             )
             for pair_id, n in enumerate(neighbor_pairs, start=1)
         ]
 
         try:
             cursor.executemany(
-                "INSERT INTO neighbors (pair_id, cell_id_a, cell_id_b, cell_type_a, cell_type_b) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO neighbors (pair_id, cell_id_a, cell_id_b, cell_type_a, cell_type_b, neighbor_type) VALUES (?, ?, ?, ?, ?, ?)",
                 neighbor_data,
             )
             conn.commit()
@@ -1154,13 +892,14 @@ def build_cell_graph_database_3d(
                 for n in neighbor_pairs:
                     try:
                         cursor.execute(
-                            "INSERT INTO neighbors (pair_id, cell_id_a, cell_id_b, cell_type_a, cell_type_b) VALUES (?, ?, ?, ?, ?)",
+                            "INSERT INTO neighbors (pair_id, cell_id_a, cell_id_b, cell_type_a, cell_type_b, neighbor_type) VALUES (?, ?, ?, ?, ?, ?)",
                             (
                                 next_id,
                                 n["cell_id_a"],
                                 n["cell_id_b"],
                                 n["cell_type_a"],
                                 n["cell_type_b"],
+                                n["neighbor_type"],
                             ),
                         )
                         next_id += 1
@@ -1212,7 +951,8 @@ def build_cell_graph_database_3d(
         parameters = {
             'max_distance_um': max_distance_um,
             'voxel_size_um': voxel_size_um,
-            'centroid_prefilter_radius_um': centroid_prefilter_radius_um,
+            'cell_id_column': cell_id,
+            'cell_type_column': cell_type,
             'n_jobs': n_jobs
         }
         
@@ -1231,7 +971,8 @@ def create_neighbor_edge_table_3d(
     metadata_df: pd.DataFrame,
     max_distance_um: float = 0.5,
     voxel_size_um: tuple = (0.56, 0.28, 0.28),
-    centroid_prefilter_radius_um: float = 75.0,
+    cell_id: str = 'CellID',
+    cell_type: str = 'phenotype',
     output_csv: str = None,
     n_jobs: int = 1
 ) -> pd.DataFrame:
@@ -1249,7 +990,10 @@ def create_neighbor_edge_table_3d(
             mask_3d = None
             for key in zarr_group.keys():
                 if hasattr(zarr_group[key], 'shape') and len(zarr_group[key].shape) >= 3:
-                    mask_3d = zarr_group[key]
+                    # Load into memory and drop leading (t, c) axes so the mask is (z, y, x)
+                    mask_3d = np.asarray(zarr_group[key][...])
+                    while mask_3d.ndim > 3:
+                        mask_3d = mask_3d[0]
                     break
             if mask_3d is None:
                 raise ValueError("Could not find 3D segmentation mask in ome-zarr file")
@@ -1263,17 +1007,13 @@ def create_neighbor_edge_table_3d(
         mask_3d = mask_3d.astype(mask_3d.dtype.newbyteorder('='))
         print(f"Converted to native byte order: {mask_3d.dtype}")
     
-    required_cols = ['CellID', 'phenotype', 'Z_centroid', 'Y_centroid', 'X_centroid']
-    missing_cols = [col for col in required_cols if col not in metadata_df.columns]
-    if missing_cols:
-        raise ValueError(f"Missing required columns in metadata: {missing_cols}")
-    
     neighbor_df = find_all_neighbors_by_surface_distance_3d(
         mask_3d=mask_3d,
         metadata_df=metadata_df,
         max_distance_um=max_distance_um,
         voxel_size_um=voxel_size_um,
-        centroid_prefilter_radius_um=centroid_prefilter_radius_um,
+        cell_id=cell_id,
+        cell_type=cell_type,
         n_jobs=n_jobs
     )
     
@@ -1288,13 +1028,9 @@ def create_neighbor_edge_table_database_3d(
     metadata_df: pd.DataFrame,
     max_distance_um: float = 0.5,
     voxel_size_um: tuple = (0.56, 0.28, 0.28),
-    centroid_prefilter_radius_um: float = 75.0,
     db_path: str = 'cell_neighbor_pair_graph.db',
     cell_id: str = 'CellID',
     cell_type: str = 'phenotype',
-    centroid_x: str = 'X_centroid',
-    centroid_y: str = 'Y_centroid',
-    centroid_z: str = 'Z_centroid',
     output_csv: str = None,
     output_anndata: str = None,
     n_jobs: int = 1,
@@ -1316,7 +1052,10 @@ def create_neighbor_edge_table_database_3d(
             mask_3d = None
             for key in zarr_group.keys():
                 if hasattr(zarr_group[key], 'shape') and len(zarr_group[key].shape) >= 3:
-                    mask_3d = zarr_group[key]
+                    # Load into memory and drop leading (t, c) axes so the mask is (z, y, x)
+                    mask_3d = np.asarray(zarr_group[key][...])
+                    while mask_3d.ndim > 3:
+                        mask_3d = mask_3d[0]
                     break
             if mask_3d is None:
                 raise ValueError("Could not find 3D segmentation mask in ome-zarr file")
@@ -1330,7 +1069,7 @@ def create_neighbor_edge_table_database_3d(
         mask_3d = mask_3d.astype(mask_3d.dtype.newbyteorder('='))
         print(f"Converted to native byte order: {mask_3d.dtype}")
     
-    required_cols = [cell_id, cell_type, centroid_x, centroid_y, centroid_z]
+    required_cols = [cell_id, cell_type]
     missing_cols = [col for col in required_cols if col not in metadata_df.columns]
     if missing_cols:
         raise ValueError(f"Missing required columns in metadata: {missing_cols}")
@@ -1340,13 +1079,9 @@ def create_neighbor_edge_table_database_3d(
         metadata_df=metadata_df,
         max_distance_um=max_distance_um,
         voxel_size_um=voxel_size_um,
-        centroid_prefilter_radius_um=centroid_prefilter_radius_um,
         db_path=db_path,
         cell_id=cell_id,
         cell_type=cell_type,
-        centroid_x=centroid_x,
-        centroid_y=centroid_y,
-        centroid_z=centroid_z,
         n_jobs=n_jobs,
         save_surfaces_pickle=save_surfaces_pickle,
         load_surfaces_pickle=load_surfaces_pickle,
@@ -1367,3 +1102,67 @@ def create_neighbor_edge_table_database_3d(
     export_to_duckdb(conn, duckdb_output)
 
     return conn
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build the 3D cell neighbor graph from a cell segmentation. Touching neighbors "
+            "are cells sharing a voxel face; near-neighbors are cells with any voxel inside "
+            "the EDT dilation of a cell's surface by --max-distance-um. Writes "
+            "<metadata>_neighbor_graph.db (+ .duckdb), <metadata>_neighbors_3d.csv, "
+            "<metadata>_neighbors_3d.h5ad and the surfaces / graph-state pickles next to "
+            "the metadata CSV unless paths are given."
+        )
+    )
+    parser.add_argument("--segmentation-zarr", required=True,
+                        help="Cell segmentation OME-Zarr (cell IDs as labels).")
+    parser.add_argument("--metadata-csv", required=True,
+                        help="Per-cell metadata CSV. Only the cell ID and cell type columns are used.")
+    parser.add_argument("--max-distance-um", type=float, default=0.5,
+                        help="Surface-to-surface threshold in um; 0 = touching only (default 0.5).")
+    parser.add_argument("--voxel-size-um", type=float, nargs=3, default=[0.56, 0.28, 0.28],
+                        metavar=("Z", "Y", "X"),
+                        help="Voxel size in um, Z Y X order (default 0.56 0.28 0.28).")
+    parser.add_argument("--cell-id", default="CellID",
+                        help="Name of the metadata column holding the integer cell IDs that match "
+                             "the segmentation mask labels (default CellID).")
+    parser.add_argument("--cell-type", default="phenotype",
+                        help="Name of the metadata column holding each cell's type/phenotype "
+                             "(default phenotype).")
+    parser.add_argument("--db-path", default=None, help="Output SQLite path (default: next to metadata).")
+    parser.add_argument("--output-csv", default=None, help="Output edge CSV (default: next to metadata).")
+    parser.add_argument("--output-anndata", default=None, help="Output .h5ad (default: next to metadata).")
+    parser.add_argument("--load-surfaces-pickle", default=None,
+                        help="Reuse a previously saved global-surface pickle.")
+    parser.add_argument("--n-jobs", type=int, default=1,
+                        help="Parallel workers for the per-cell EDT dilation (default 1).")
+    args = parser.parse_args(argv)
+
+    # Lazy import: the API wrapper imports this module.
+    from ..api.wrapper_3d import find_cell_neighbors_3d
+
+    try:
+        find_cell_neighbors_3d(
+            ome_zarr_path=args.segmentation_zarr,
+            metadata_csv_path=args.metadata_csv,
+            max_distance_um=args.max_distance_um,
+            voxel_size_um=tuple(args.voxel_size_um),
+            cell_id=args.cell_id,
+            cell_type=args.cell_type,
+            db_path=args.db_path,
+            output_csv=args.output_csv,
+            output_anndata=args.output_anndata,
+            n_jobs=args.n_jobs,
+            load_surfaces_pickle=args.load_surfaces_pickle,
+        )
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

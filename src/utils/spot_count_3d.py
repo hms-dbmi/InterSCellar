@@ -17,6 +17,13 @@ from ..core.calculate_interscellar_scores_3d_intensity import (
     _read_label_bbox_zyx,
     _to_spatial_shape_zyx,
 )
+from ..core.calculate_interscellar_scores_3d_point import (
+    _FOOTPRINT_KEYS,
+    _check_grid,
+    _declared_volume_shape,
+    _open_archive,
+    _read_archive_table,
+)
 
 _AXIS_EXACT = {
     "x": ("x", "X"),
@@ -161,6 +168,69 @@ def _spot_labels_at_voxels(
     return out
 
 
+def _spot_counts_from_pair_archive(
+    group: object,
+    table: Dict[str, object],
+    zs: np.ndarray,
+    ys: np.ndarray,
+    xs: np.ndarray,
+    shape_zyx: Tuple[int, int, int],
+) -> Tuple[Dict[int, int], np.ndarray]:
+    """Count spots per pair from the lossless pair_volumes archive.
+
+    A spot is counted once for every pair whose footprint (territory_a, corridor,
+    territory_b) contains it, so spots in overlapping pairs are counted for each pair.
+    Returns ({pair_id: count}, number of pairs claiming each spot).
+    """
+    z_size, y_size, x_size = shape_zyx
+    hits = np.zeros(int(zs.size), dtype=np.int64)
+    in_bounds = (
+        (zs >= 0)
+        & (zs < z_size)
+        & (ys >= 0)
+        & (ys < y_size)
+        & (xs >= 0)
+        & (xs < x_size)
+    )
+    spot_idx = np.nonzero(in_bounds)[0]
+    order = np.argsort(zs[spot_idx], kind="mergesort")
+    spot_idx = spot_idx[order]
+    pz = zs[spot_idx]
+    py = ys[spot_idx]
+    px = xs[spot_idx]
+
+    pair_ids = table["pair_id"]
+    origins = table["origin_zyx"]
+    shapes = table["shape_zyx"]
+    spans = table["spans"]
+    arrays = {name: group[name] for name in _FOOTPRINT_KEYS}
+
+    counts: Dict[int, int] = {}
+    for row in tqdm(range(int(table["n_rows"])), desc="Counting spots per pair", unit="pair"):
+        oz, oy, ox = (int(v) for v in origins[row])
+        sz, sy, sx = (int(v) for v in shapes[row])
+        lo, hi = np.searchsorted(pz, [oz, oz + sz])
+        if lo == hi:
+            continue
+        cy = py[lo:hi] - oy
+        cx = px[lo:hi] - ox
+        cand = np.nonzero((cy >= 0) & (cy < sy) & (cx >= 0) & (cx < sx))[0] + lo
+        if cand.size == 0:
+            continue
+        local = (((pz[cand] - oz) * sy + (py[cand] - oy)) * sx + (px[cand] - ox)).astype(np.uint64)
+        inside = np.zeros(cand.size, dtype=bool)
+        for name in _FOOTPRINT_KEYS:
+            s0, s1 = (int(v) for v in spans[name][row])
+            if s1 > s0:
+                voxels = np.cumsum(np.asarray(arrays[name][s0:s1]), dtype=np.uint64)
+                inside |= np.isin(local, voxels)
+        n = int(inside.sum())
+        if n:
+            counts[int(pair_ids[row])] = n
+            hits[spot_idx[cand[inside]]] += 1
+    return counts, hits
+
+
 def count_spots_per_volume_3d(
     combined_zarr: str,
     metadata_csv: str,
@@ -171,6 +241,7 @@ def count_spots_per_volume_3d(
     x_column: Optional[str] = None,
     y_column: Optional[str] = None,
     z_column: Optional[str] = None,
+    pair_volumes: bool = False,
 ) -> str:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     combined_path = _find_zarr_store(combined_zarr, script_dir)
@@ -189,14 +260,36 @@ def count_spots_per_volume_3d(
         output_csv = _default_output_csv(metadata_path, biomarker.strip().replace(" ", "_"))
     output_csv = os.path.abspath(output_csv)
 
-    print(f"Loading combined zarr: {combined_path}")
-    root = zarr.open(combined_path, mode="r")
-    key, labels = _pick_segmentation_label_array(root)
-    z_size, y_size, x_size = _to_spatial_shape_zyx(labels)
-    print(f"  Label key '{key}' shape (Z, Y, X): {(z_size, y_size, x_size)}")
+    if pair_volumes:
+        print(f"Loading pair_volumes archive: {combined_path}")
+        root, group = _open_archive(combined_path)
+        table = _read_archive_table(group, combined_path)
+        shape_zyx, shape_source = _declared_volume_shape(root, group)
+        if shape_zyx is None:
+            raise ValueError(
+                f"{combined_path} does not declare its volume shape (no preview array "
+                f"or 'volume_shape_zyx' attribute), so spot coordinates cannot be checked."
+            )
+        _check_grid(shape_zyx, table["origin_zyx"], table["shape_zyx"], table["pair_id"], shape_source)
+        z_size, y_size, x_size = shape_zyx
+        print(f"  {table['n_rows']} pairs; volume shape (Z, Y, X) from {shape_source}: {shape_zyx}")
+    else:
+        print(f"Loading combined zarr: {combined_path}")
+        root = zarr.open(combined_path, mode="r")
+        key, labels = _pick_segmentation_label_array(root)
+        z_size, y_size, x_size = _to_spatial_shape_zyx(labels)
+        print(f"  Label key '{key}' shape (Z, Y, X): {(z_size, y_size, x_size)}")
 
     print(f"Loading metadata: {metadata_path}")
     metadata_df = pd.read_csv(metadata_path)
+    if (
+        pair_volumes
+        and volume_id_column == "id"
+        and "id" not in metadata_df.columns
+        and "pair_id" in metadata_df.columns
+    ):
+        volume_id_column = "pair_id"
+        print("  Using metadata column 'pair_id' as the volume ID")
     if volume_id_column not in metadata_df.columns:
         raise ValueError(
             f"Metadata CSV is missing '{volume_id_column}'. "
@@ -227,20 +320,30 @@ def count_spots_per_volume_3d(
     ys = np.rint(y_f).astype(np.int64)
     zs = np.rint(z_f).astype(np.int64)
 
-    spot_labels = _spot_labels_at_voxels(
-        labels, zs, ys, xs, (z_size, y_size, x_size)
-    )
-    inside = spot_labels > 0
-    n_inside = int(inside.sum())
-    print(
-        f"{n_inside} out of total {total_spots} spots were detected inside "
-        "an interscellar or cell only volume"
-    )
-
     counts: Dict[int, int] = {}
-    if n_inside:
-        uniq, freq = np.unique(spot_labels[inside], return_counts=True)
-        counts = {int(vid): int(n) for vid, n in zip(uniq, freq)}
+    if pair_volumes:
+        counts, hits = _spot_counts_from_pair_archive(
+            group, table, zs, ys, xs, (z_size, y_size, x_size)
+        )
+        print(
+            f"{int((hits > 0).sum())} out of total {total_spots} spots were detected inside "
+            f"at least one interscellar pair volume; {int((hits > 1).sum())} of them lie in "
+            f"overlapping pairs and are counted once per pair "
+            f"({int(hits.sum())} spot-pair counts in total)"
+        )
+    else:
+        spot_labels = _spot_labels_at_voxels(
+            labels, zs, ys, xs, (z_size, y_size, x_size)
+        )
+        inside = spot_labels > 0
+        n_inside = int(inside.sum())
+        print(
+            f"{n_inside} out of total {total_spots} spots were detected inside "
+            "an interscellar or cell only volume"
+        )
+        if n_inside:
+            uniq, freq = np.unique(spot_labels[inside], return_counts=True)
+            counts = {int(vid): int(n) for vid, n in zip(uniq, freq)}
 
     volume_ids = pd.to_numeric(metadata_df[volume_id_column], errors="coerce")
     metadata_out = metadata_df.copy()
@@ -319,6 +422,15 @@ def main(argv: Optional[List[str]] = None) -> None:
         default=None,
         help="Spots CSV column for Z (auto-detected if omitted).",
     )
+    parser.add_argument(
+        "--pair-volumes",
+        action="store_true",
+        help=(
+            "Count against the lossless 'pair_volumes' archive of an adaptive "
+            "interscellar zarr instead of a label array. A spot in overlapping pairs "
+            "is counted once for every pair that contains it. Metadata IDs are pair_id."
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -332,6 +444,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             x_column=args.x_column,
             y_column=args.y_column,
             z_column=args.z_column,
+            pair_volumes=args.pair_volumes,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
